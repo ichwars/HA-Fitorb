@@ -5,8 +5,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,15 +32,18 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -61,7 +67,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.ichwars.fitorb.relay.BuildConfig
 import io.github.ichwars.fitorb.relay.R
 import io.github.ichwars.fitorb.relay.data.RelaySampleDto
 import io.github.ichwars.fitorb.relay.data.RelaySampleValue
@@ -71,6 +81,7 @@ import io.github.ichwars.fitorb.relay.settings.MAX_SYNC_INTERVAL_MINUTES
 import io.github.ichwars.fitorb.relay.settings.MIN_STEP_GOAL_STEPS
 import io.github.ichwars.fitorb.relay.settings.MIN_SYNC_INTERVAL_MINUTES
 import io.github.ichwars.fitorb.relay.settings.RelaySettings
+import io.github.ichwars.fitorb.relay.settings.RelaySendStatus
 import io.github.ichwars.fitorb.relay.settings.STEP_GOAL_INCREMENT_STEPS
 import io.github.ichwars.fitorb.relay.sync.RelaySyncResult
 import java.text.NumberFormat
@@ -81,6 +92,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val AppBlack = Color(0xFF040707)
@@ -103,7 +117,7 @@ private val SleepAwakeColor = Color(0xFFFFA629)
 
 private val FitorbColorScheme = darkColorScheme(
     primary = AppGreen,
-    onPrimary = Color.White,
+    onPrimary = AppBlack,
     secondary = AppSilver,
     background = AppBlack,
     onBackground = AppText,
@@ -133,6 +147,8 @@ fun FitorbRelayApp(
     onSave: (RelaySettings) -> Unit,
     onUpload: suspend (RelaySettings) -> RelaySyncResult,
     onLoadSamples: suspend (RelaySettings) -> List<RelaySampleDto>,
+    onLoadSendStatus: () -> RelaySendStatus?,
+    onHealthConnectChange: (Boolean, (Boolean) -> Unit) -> Unit,
 ) {
     var homeAssistantUrl by rememberSaveable {
         mutableStateOf(initialSettings.homeAssistantUrl)
@@ -157,18 +173,22 @@ fun FitorbRelayApp(
             ),
         )
     }
+    var healthConnectEnabled by rememberSaveable { mutableStateOf(initialSettings.healthConnectEnabled) }
+    var healthConnectMessage by rememberSaveable { mutableStateOf("") }
     var setupStep by rememberSaveable {
         mutableStateOf(if (initialSettings.isReadyForUpload()) 2 else 0)
     }
     var activeTab by rememberSaveable { mutableStateOf(RelayTab.Home.key) }
-    var uploadState by rememberSaveable { mutableStateOf("ready") }
+    var uploadState by remember { mutableStateOf("ready") }
     var uploadError by rememberSaveable { mutableStateOf("") }
     var acceptedCount by rememberSaveable { mutableStateOf<Int?>(null) }
+    var sentCount by rememberSaveable { mutableStateOf<Int?>(null) }
     var duplicateCount by rememberSaveable { mutableStateOf<Int?>(null) }
     var rejectedCount by rememberSaveable { mutableStateOf<Int?>(null) }
+    var lastSendTimestamp by rememberSaveable { mutableStateOf(0L) }
     var hasUploaded by rememberSaveable { mutableStateOf(false) }
     var mobileRelayActive by rememberSaveable { mutableStateOf(false) }
-    var uploading by rememberSaveable { mutableStateOf(false) }
+    var uploading by remember { mutableStateOf(false) }
     var latestRingSamples by remember { mutableStateOf<List<RelaySampleDto>>(emptyList()) }
     val scope = rememberCoroutineScope()
 
@@ -180,6 +200,7 @@ fun FitorbRelayApp(
         syncIntervalMinutes = syncInterval,
         ringName = ringName,
         stepGoal = stepGoal,
+        healthConnectEnabled = healthConnectEnabled,
     )
 
     fun saveCurrentSettings() = onSave(currentSettings())
@@ -192,10 +213,11 @@ fun FitorbRelayApp(
         uploadError = ""
         scope.launch {
             try {
-                val result = onUpload(settings)
+                val result = kotlinx.coroutines.withTimeout(120_000) { onUpload(settings) }
                 val ack = result.ack
                 latestRingSamples = result.capturedSamples.ifEmpty { result.uploadedSamples }
                 acceptedCount = ack.accepted.size
+                sentCount = result.uploadedSamples.size
                 duplicateCount = ack.duplicates.size
                 rejectedCount = ack.rejected.size
                 mobileRelayActive = result.capturedSamples.isNotEmpty()
@@ -209,9 +231,35 @@ fun FitorbRelayApp(
                 uploadError = exception.message.orEmpty()
                 mobileRelayActive = false
                 uploadState = "error"
+            } catch (exception: TimeoutCancellationException) {
+                uploadError = "Send timed out. Close other ring apps and try again."
+                mobileRelayActive = false
+                uploadState = "error"
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                uploadError = exception.message.orEmpty()
+                mobileRelayActive = false
+                uploadState = "error"
             } finally {
                 uploading = false
             }
+        }
+    }
+    LaunchedEffect(setupStep) {
+        while (setupStep >= 2) {
+            onLoadSendStatus()?.takeIf { status ->
+                !uploading && status.timestampMillis > lastSendTimestamp
+            }?.let { status ->
+                sentCount = status.sent
+                acceptedCount = status.accepted
+                duplicateCount = status.duplicates
+                rejectedCount = status.rejected
+                lastSendTimestamp = status.timestampMillis
+                hasUploaded = true
+                uploadState = "ok"
+            }
+            delay(2_000)
         }
     }
 
@@ -233,6 +281,7 @@ fun FitorbRelayApp(
         "sending" -> stringResource(R.string.status_sending)
         "ok" -> stringResource(
             R.string.status_ok,
+            sentCount ?: 0,
             acceptedCount ?: 0,
             duplicateCount ?: 0,
             rejectedCount ?: 0,
@@ -319,6 +368,25 @@ fun FitorbRelayApp(
                     onRingNameChange = { ringName = it },
                     onSyncIntervalChange = { syncInterval = it },
                     onStepGoalChange = { stepGoal = it },
+                    healthConnectEnabled = healthConnectEnabled,
+                    healthConnectMessage = healthConnectMessage,
+                    onHealthConnectChange = { enabled ->
+                        if (!enabled) {
+                            healthConnectEnabled = false
+                            healthConnectMessage = "off"
+                            saveCurrentSettings()
+                        } else {
+                            onHealthConnectChange(true) { granted ->
+                                healthConnectEnabled = granted
+                                healthConnectMessage = if (granted) {
+                                    "on"
+                                } else {
+                                    "unavailable"
+                                }
+                                saveCurrentSettings()
+                            }
+                        }
+                    },
                     onSave = ::saveCurrentSettings,
                 )
             }
@@ -562,6 +630,7 @@ private fun HomeAssistantSetupStep(
                     stringResource(R.string.button_test_send)
                 },
                 enabled = canUpload,
+                loading = uploading,
                 onClick = onUpload,
                 modifier = Modifier.weight(1f),
             )
@@ -603,6 +672,9 @@ private fun RelayDashboard(
     onRingNameChange: (String) -> Unit,
     onSyncIntervalChange: (Int) -> Unit,
     onStepGoalChange: (Int) -> Unit,
+    healthConnectEnabled: Boolean,
+    healthConnectMessage: String,
+    onHealthConnectChange: (Boolean) -> Unit,
     onSave: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -644,6 +716,9 @@ private fun RelayDashboard(
                         onRingNameChange = onRingNameChange,
                         onSyncIntervalChange = onSyncIntervalChange,
                         onStepGoalChange = onStepGoalChange,
+                        healthConnectEnabled = healthConnectEnabled,
+                        healthConnectMessage = healthConnectMessage,
+                        onHealthConnectChange = onHealthConnectChange,
                         onSave = onSave,
                     )
                     else -> HomeScreen(
@@ -940,13 +1015,15 @@ private fun ActivityPeriodSelector(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(18.dp))
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(24.dp))
                     .background(if (selected) AppSilver.copy(alpha = 0.14f) else Color.Transparent)
                     .clickable(
                         interactionSource = interactionSource,
-                        indication = null,
-                    ) { onSelectedPeriodChange(key) },
+                        indication = LocalIndication.current,
+                        role = Role.RadioButton,
+                    ) { onSelectedPeriodChange(key) }
+                    .semantics { this.selected = selected },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -1888,6 +1965,9 @@ private fun MoreScreen(
     onRingNameChange: (String) -> Unit,
     onSyncIntervalChange: (Int) -> Unit,
     onStepGoalChange: (Int) -> Unit,
+    healthConnectEnabled: Boolean,
+    healthConnectMessage: String,
+    onHealthConnectChange: (Boolean) -> Unit,
     onSave: () -> Unit,
 ) {
     Text(
@@ -1946,6 +2026,35 @@ private fun MoreScreen(
             stepGoal = settings.stepGoal,
             onStepGoalChange = onStepGoalChange,
         )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(stringResource(R.string.health_connect_title), color = AppText)
+                Text(
+                    stringResource(R.string.health_connect_description),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppMuted,
+                )
+                if (healthConnectMessage.isNotBlank()) {
+                    Text(
+                        when (healthConnectMessage) {
+                            "on" -> stringResource(R.string.health_connect_on)
+                            "off" -> stringResource(R.string.health_connect_off)
+                            else -> stringResource(R.string.health_connect_unavailable)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppMuted,
+                    )
+                }
+            }
+            Switch(
+                checked = healthConnectEnabled,
+                onCheckedChange = onHealthConnectChange,
+            )
+        }
         StatusPill(label = uploadStatus, active = uploadOk)
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1963,6 +2072,7 @@ private fun MoreScreen(
                     stringResource(R.string.button_test)
                 },
                 enabled = canUpload,
+                loading = uploading,
                 onClick = onUpload,
                 modifier = Modifier.weight(1f),
             )
@@ -2130,8 +2240,10 @@ private fun FloatingBottomBar(
                 val label = stringResource(tab.labelRes)
                 val interactionSource = remember { MutableInteractionSource() }
                 val hovered by interactionSource.collectIsHoveredAsState()
+                val pressed by interactionSource.collectIsPressedAsState()
                 val tabColor = when {
                     selected -> AppGreen
+                    pressed -> AppText
                     hovered -> AppText
                     else -> AppMuted
                 }
@@ -2142,8 +2254,10 @@ private fun FloatingBottomBar(
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(
                             interactionSource = interactionSource,
-                            indication = null,
+                            indication = LocalIndication.current,
+                            role = Role.Tab,
                         ) { onTabSelected(tab) }
+                        .semantics { this.selected = selected }
                         .padding(top = 5.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -2351,19 +2465,35 @@ private fun PrimaryRelayButton(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    loading: Boolean = false,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.97f else 1f,
+        label = "Primary button press",
+    )
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.height(52.dp),
+        modifier = modifier.height(52.dp).scale(pressScale),
+        interactionSource = interactionSource,
         colors = ButtonDefaults.buttonColors(
             containerColor = AppGreen,
-            contentColor = Color.White,
+            contentColor = AppBlack,
             disabledContainerColor = AppPanelSoft,
             disabledContentColor = AppDim,
         ),
         shape = RoundedCornerShape(26.dp),
     ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                color = AppBlack,
+                strokeWidth = 2.dp,
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+        }
         Text(text = text, fontWeight = FontWeight.SemiBold)
     }
 }
@@ -2374,9 +2504,16 @@ private fun SecondaryRelayButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.97f else 1f,
+        label = "Secondary button press",
+    )
     OutlinedButton(
         onClick = onClick,
-        modifier = modifier.height(52.dp),
+        modifier = modifier.height(52.dp).scale(pressScale),
+        interactionSource = interactionSource,
         colors = ButtonDefaults.outlinedButtonColors(contentColor = AppText),
         border = androidx.compose.foundation.BorderStroke(1.dp, AppLine),
         shape = RoundedCornerShape(26.dp),
@@ -2863,7 +3000,9 @@ private fun sleepStageColor(stage: String): Color =
     }
 
 private fun RelaySettings.isReadyForUpload(): Boolean =
-    homeAssistantUrl.trim().startsWith("https://", ignoreCase = true) &&
+    (homeAssistantUrl.trim().startsWith("https://", ignoreCase = true) ||
+        (BuildConfig.ALLOW_CLEARTEXT_HTTP &&
+            homeAssistantUrl.trim().startsWith("http://", ignoreCase = true))) &&
         relayToken.trim().startsWith("fitorb_relay_") &&
         relayId.trim().isNotEmpty() &&
         ringId.trim().isNotEmpty()

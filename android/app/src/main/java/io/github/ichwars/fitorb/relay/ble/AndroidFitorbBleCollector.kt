@@ -13,17 +13,23 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.core.content.ContextCompat
 import io.github.ichwars.fitorb.relay.data.RelaySampleDto
+import io.github.ichwars.fitorb.relay.data.RelaySampleValue
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -34,6 +40,7 @@ private val UART_NOTIFY_UUID: UUID = UUID.fromString(FitorbHistoryProtocol.NORDI
 private val BIG_DATA_SERVICE_UUID: UUID = UUID.fromString(FitorbHistoryProtocol.COLMI_BIG_DATA_SERVICE_UUID)
 private val BIG_DATA_WRITE_UUID: UUID = UUID.fromString(FitorbHistoryProtocol.COLMI_BIG_DATA_WRITE_UUID)
 private val BIG_DATA_NOTIFY_UUID: UUID = UUID.fromString(FitorbHistoryProtocol.COLMI_BIG_DATA_NOTIFY_UUID)
+private const val TAG = "FitorbBleCollector"
 
 class FitorbBleCollectionException(
     message: String,
@@ -43,7 +50,7 @@ class FitorbBleCollectionException(
 class AndroidFitorbBleCollector(
     context: Context,
     private val scanTimeoutMillis: Long = 10_000,
-    private val operationTimeoutMillis: Long = 6_000,
+    private val operationTimeoutMillis: Long = 12_000,
 ) : FitorbBleCollector {
     private val appContext = context.applicationContext
 
@@ -56,11 +63,35 @@ class AndroidFitorbBleCollector(
         }
         val device = findDevice(adapter, normalizedRingId)
         val capturedAt = Instant.now()
-        return FitorbGattSession(appContext, device, operationTimeoutMillis).use { session ->
-            session.connect()
-            session.collectSamples()
-        }.map { sample ->
-            sample.toRelaySampleDto(normalizedRingId, capturedAt)
+        return try {
+            Log.i(TAG, "Connecting directly to ${device.address}")
+            FitorbGattSession(appContext, device, operationTimeoutMillis, autoConnect = false).use { session ->
+                session.connect()
+                session.collectSamples()
+            }.map { sample ->
+                sample.toRelaySampleDto(normalizedRingId, capturedAt)
+            }
+        } catch (firstError: TimeoutCancellationException) {
+            // If the peripheral is between advertising intervals, let Android wait for its
+            // next advertisement instead of immediately repeating the same direct request.
+            delay(750)
+            try {
+                Log.i(TAG, "Direct connection timed out; waiting for next advertisement")
+                FitorbGattSession(
+                    appContext,
+                    device,
+                    operationTimeoutMillis * 2,
+                    autoConnect = true,
+                ).use { session ->
+                    session.connect()
+                    session.collectSamples()
+                }.map { sample -> sample.toRelaySampleDto(normalizedRingId, capturedAt) }
+            } catch (secondError: TimeoutCancellationException) {
+                throw FitorbBleCollectionException(
+                    "Timed out connecting to the ring after direct and advertisement-waiting attempts.",
+                    secondError,
+                )
+            }
         }
     }
 
@@ -73,12 +104,11 @@ class AndroidFitorbBleCollector(
     @SuppressLint("MissingPermission")
     private suspend fun findDevice(adapter: BluetoothAdapter, ringId: String): BluetoothDevice {
         ensureConnectPermission()
-        if (BluetoothAdapter.checkBluetoothAddress(ringId)) {
-            return adapter.getRemoteDevice(ringId)
-        }
+        val normalizedAddress = ringId.uppercase(Locale.US)
         ensureScanPermission()
         val scanner = adapter.bluetoothLeScanner
             ?: throw FitorbBleCollectionException("Bluetooth LE scanner unavailable")
+        val addressSuffix = normalizedAddress.replace(":", "").takeLast(4)
         val found = CompletableDeferred<BluetoothDevice>()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -86,9 +116,14 @@ class AndroidFitorbBleCollector(
                 val name = result.scanRecord?.deviceName ?: device.name.orEmpty()
                 val acceptsAnyColmiRing = ringId.equals("R02", ignoreCase = true) ||
                     ringId.equals("COLMI", ignoreCase = true)
+                // COLMI rings can rotate their Bluetooth address while retaining the last
+                // four MAC digits in their advertised name, e.g. "COLMI R12_CF00".
+                val isRotatedAddressMatch = BluetoothAdapter.checkBluetoothAddress(normalizedAddress) &&
+                    name.uppercase(Locale.US).endsWith("_$addressSuffix")
                 if (device.address.equals(ringId, ignoreCase = true) ||
                     name.equals(ringId, ignoreCase = true) ||
                     name.startsWith(ringId, ignoreCase = true) ||
+                    isRotatedAddressMatch ||
                     (acceptsAnyColmiRing && name.startsWith("R02_", ignoreCase = true)) ||
                     (acceptsAnyColmiRing && name.contains("COLMI", ignoreCase = true))
                 ) {
@@ -100,9 +135,22 @@ class AndroidFitorbBleCollector(
                 found.completeExceptionally(FitorbBleCollectionException("BLE scan failed: $errorCode"))
             }
         }
-        scanner.startScan(callback)
+        scanner.startScan(
+            null,
+            ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+            callback,
+        )
         return try {
-            withTimeout(scanTimeoutMillis) { found.await() }
+            withTimeout(scanTimeoutMillis.coerceAtMost(8_000)) { found.await() }.also {
+                Log.i(TAG, "Found ring advertisement from ${it.address} (${it.name})")
+            }
+        } catch (error: TimeoutCancellationException) {
+            if (BluetoothAdapter.checkBluetoothAddress(normalizedAddress)) {
+                Log.i(TAG, "Ring was not advertising; using configured address $normalizedAddress")
+                adapter.getRemoteDevice(normalizedAddress)
+            } else {
+                throw FitorbBleCollectionException("No matching ring found during Bluetooth scan.", error)
+            }
         } finally {
             scanner.stopScan(callback)
         }
@@ -131,6 +179,7 @@ private class FitorbGattSession(
     private val context: Context,
     private val device: BluetoothDevice,
     private val timeoutMillis: Long,
+    private val autoConnect: Boolean,
 ) : AutoCloseable {
     private var gatt: BluetoothGatt? = null
     private var connected = CompletableDeferred<Unit>()
@@ -147,6 +196,7 @@ private class FitorbGattSession(
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            Log.i(TAG, "GATT state changed: status=$status state=$newState autoConnect=$autoConnect")
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 connected.completeExceptionally(FitorbBleCollectionException("GATT connection failed: $status"))
                 return
@@ -174,7 +224,9 @@ private class FitorbGattSession(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
-            characteristic.value?.let { routeNotification(characteristic.uuid, it) }
+            @Suppress("DEPRECATION")
+            val value = characteristic.value
+            value?.let { routeNotification(characteristic.uuid, it) }
         }
 
         override fun onCharacteristicChanged(
@@ -208,7 +260,7 @@ private class FitorbGattSession(
     suspend fun connect() {
         connected = CompletableDeferred()
         servicesDiscovered = CompletableDeferred()
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        gatt = device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE)
             ?: throw FitorbBleCollectionException("Unable to create GATT connection")
         withTimeout(timeoutMillis) { connected.await() }
         val activeGatt = requireGatt()
@@ -226,6 +278,16 @@ private class FitorbGattSession(
         readBattery()?.let { samples += it }
         samples += readActivityHistory()
         samples += readHeartRateHistory()
+        readHealthMeasurement(
+            readingType = 0x03,
+            metric = "spo2",
+            unit = "%",
+        ) { it as? ParsedRingPacket.Spo2 }?.let { samples += it }
+        readHealthMeasurement(
+            readingType = 0x08,
+            metric = "stress",
+            unit = null,
+        ) { it as? ParsedRingPacket.Stress }?.let { samples += it }
         samples += readSleepHistory()
         return samples
     }
@@ -256,11 +318,14 @@ private class FitorbGattSession(
     }
 
     private suspend fun readBattery(): List<RingCollectedSample>? {
-        writeUart(FitorbProtocol.buildCommand("03"))
-        val parsed = readUartParsed {
-            it is ParsedRingPacket.Battery
-        } ?: return null
-        return parsed.toCollectedSamples(Instant.now())
+        repeat(2) {
+            writeUart(FitorbProtocol.buildCommand("03"))
+            val parsed = readUartParsed {
+                it is ParsedRingPacket.Battery
+            }
+            if (parsed != null) return parsed.toCollectedSamples(Instant.now())
+        }
+        return null
     }
 
     private suspend fun readActivityHistory(): List<RingCollectedSample> {
@@ -286,6 +351,52 @@ private class FitorbGattSession(
         } ?: parser.finishPartial()
     }
 
+    private suspend fun <T : ParsedRingPacket> readHealthMeasurement(
+        readingType: Int,
+        metric: String,
+        unit: String?,
+        parse: (ParsedRingPacket) -> T?,
+    ): RingCollectedSample? {
+        require(readingType in 0..0xff) { "readingType must fit in one byte" }
+        val typeHex = "%02x".format(readingType)
+        try {
+            writeUart(FitorbProtocol.buildCommand("69${typeHex}01"))
+            delay(500)
+            writeUart(FitorbProtocol.buildCommand("69${typeHex}03"))
+            return withTimeoutOrNull(timeoutMillis * 5) {
+                while (true) {
+                    val rawPacket = uartNotifications.receive()
+                    Log.d(TAG, "$metric notification: ${rawPacket.toHexString()}")
+                    val packet = FitorbProtocol.parseNotification(rawPacket)
+                    val health = packet?.let(parse) ?: continue
+                    val value = when (health) {
+                        is ParsedRingPacket.Spo2 -> health.value
+                        is ParsedRingPacket.Stress -> health.value
+                        else -> null
+                    }
+                    if (value != null) {
+                        return@withTimeoutOrNull RingCollectedSample(
+                            metric = metric,
+                            timestamp = Instant.now(),
+                            value = RelaySampleValue.IntValue(value),
+                            unit = unit,
+                            localDate = LocalDate.now(ZoneOffset.UTC).toString(),
+                        )
+                    }
+                }
+                null
+            }.also { sample ->
+                if (sample == null) Log.w(TAG, "No $metric value returned by ring")
+            }
+        } finally {
+            try {
+                writeUart(FitorbProtocol.buildCommand("6a${typeHex}0000"))
+            } catch (error: Exception) {
+                Log.w(TAG, "Unable to stop $metric measurement", error)
+            }
+        }
+    }
+
     private suspend fun readSleepHistory(): List<RingCollectedSample> {
         val write = bigDataWrite ?: return emptyList()
         if (bigDataNotify == null) return emptyList()
@@ -293,14 +404,23 @@ private class FitorbGattSession(
         val parser = BigDataFrameParser()
         return withTimeoutOrNull(timeoutMillis * 2) {
             while (true) {
-                val frames = parser.consume(bigDataNotifications.receive())
+                val chunk = bigDataNotifications.receive()
+                Log.d(TAG, "Sleep big-data chunk (${chunk.size} bytes): ${chunk.toHexString()}")
+                val frames = parser.consume(chunk)
                 val frame = frames.firstOrNull { it.dataId == FitorbHistoryProtocol.BIG_DATA_SLEEP_ID }
                 if (frame != null) {
-                    return@withTimeoutOrNull FitorbHistoryProtocol.parseSleepPayload(frame.payload).samples
+                    val samples = FitorbHistoryProtocol.parseSleepPayload(frame.payload).samples
+                    Log.d(
+                        TAG,
+                        "Sleep frame payload=${frame.payload.size} bytes, samples=${samples.size}",
+                    )
+                    return@withTimeoutOrNull samples
                 }
             }
             emptyList()
-        } ?: emptyList()
+        } ?: emptyList<RingCollectedSample>().also {
+            Log.w(TAG, "Timed out waiting for R12 sleep history")
+        }
     }
 
     private suspend fun readUartParsed(
@@ -396,4 +516,8 @@ private class FitorbGattSession(
 
     private fun requireGatt(): BluetoothGatt =
         gatt ?: throw FitorbBleCollectionException("GATT connection unavailable")
+}
+
+private fun ByteArray.toHexString(): String = joinToString(separator = "") { byte ->
+    "%02x".format(byte.toInt() and 0xff)
 }

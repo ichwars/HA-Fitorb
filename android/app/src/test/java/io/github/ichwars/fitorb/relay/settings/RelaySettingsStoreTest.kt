@@ -31,10 +31,10 @@ class RelaySettingsStoreTest {
 
         assertEquals(
             RelaySettings(
-                homeAssistantUrl = "",
-                relayToken = "",
+                homeAssistantUrl = DEFAULT_HOME_ASSISTANT_URL,
+                relayToken = DEFAULT_RELAY_TOKEN,
                 relayId = "",
-                ringId = "",
+                ringId = DEFAULT_RING_ID,
                 syncIntervalMinutes = DEFAULT_SYNC_INTERVAL_MINUTES,
             ),
             store.load(),
@@ -88,5 +88,21 @@ class RelaySettingsStoreTest {
 
         assertEquals(MAX_SYNC_INTERVAL_MINUTES, store.load().syncIntervalMinutes)
         assertEquals(MAX_STEP_GOAL_STEPS, store.load().stepGoal)
+    }
+
+    @Test
+    fun sendStatusRoundTrips() {
+        val store = RelaySettingsStore(context)
+        val status = RelaySendStatus(
+            timestampMillis = 1_788_393_600_000,
+            sent = 12,
+            accepted = 7,
+            duplicates = 4,
+            rejected = 1,
+        )
+
+        store.saveSendStatus(status)
+
+        assertEquals(status, store.loadSendStatus())
     }
 }

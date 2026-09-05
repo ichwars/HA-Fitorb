@@ -5,20 +5,34 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.core.view.WindowInsetsControllerCompat
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.lifecycleScope
+import io.github.ichwars.fitorb.relay.health.HealthConnectExporter
 import io.github.ichwars.fitorb.relay.ble.AndroidFitorbBleCollector
 import io.github.ichwars.fitorb.relay.data.RelayDatabase
 import io.github.ichwars.fitorb.relay.data.toDto
 import io.github.ichwars.fitorb.relay.settings.RelaySettings
 import io.github.ichwars.fitorb.relay.settings.RelaySettingsStore
+import io.github.ichwars.fitorb.relay.settings.RelaySendStatus
 import io.github.ichwars.fitorb.relay.sync.RelaySyncRunner
 import io.github.ichwars.fitorb.relay.sync.RelaySyncScheduler
 import io.github.ichwars.fitorb.relay.sync.fitorbRelayUploader
 import io.github.ichwars.fitorb.relay.ui.FitorbRelayApp
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
+    private var healthPermissionResult: ((Boolean) -> Unit)? = null
+    private val healthPermissionLauncher = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) { granted ->
+        healthPermissionResult?.invoke(granted.containsAll(HealthConnectExporter.permissions))
+        healthPermissionResult = null
+    }
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
@@ -33,6 +47,7 @@ class MainActivity : ComponentActivity() {
         val database = RelayDatabase.open(this)
         val defaultRelayId = defaultRelayId()
         val initialSettings = store.load().withDefaultRelayId(defaultRelayId)
+        val healthConnect = HealthConnectExporter(this)
         if (initialSettings.isReadyForRelay()) {
             RelaySyncScheduler.ensureNext(this, initialSettings.syncIntervalMinutes)
         }
@@ -57,8 +72,31 @@ class MainActivity : ComponentActivity() {
                         collector = AndroidFitorbBleCollector(this),
                         uploader = fitorbRelayUploader(normalized.homeAssistantUrl),
                         appVersion = FITORB_APP_VERSION,
-                    ).run(normalized).also {
+                    ).run(normalized).also { result ->
+                        if (normalized.healthConnectEnabled) {
+                            runCatching {
+                                withTimeoutOrNull(10_000) { healthConnect.export(result.capturedSamples) }
+                            }
+                        }
+                        store.saveSendStatus(result.toSendStatus())
                         RelaySyncScheduler.replaceNext(this, normalized.syncIntervalMinutes)
+                    }
+                },
+                onLoadSendStatus = store::loadSendStatus,
+                onHealthConnectChange = { enabled, completed ->
+                    if (!enabled) {
+                        completed(false)
+                    } else if (!healthConnect.isAvailable) {
+                        completed(false)
+                    } else {
+                        lifecycleScope.launch {
+                            if (healthConnect.hasPermissions()) {
+                                completed(true)
+                            } else {
+                                healthPermissionResult = completed
+                                healthPermissionLauncher.launch(HealthConnectExporter.permissions)
+                            }
+                        }
                     }
                 },
                 onLoadSamples = { settings ->
@@ -93,14 +131,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun io.github.ichwars.fitorb.relay.sync.RelaySyncResult.toSendStatus() = RelaySendStatus(
+    timestampMillis = System.currentTimeMillis(),
+    sent = uploadedSamples.size,
+    accepted = ack.accepted.size,
+    duplicates = ack.duplicates.size,
+    rejected = ack.rejected.size,
+)
+
 private fun ComponentActivity.configureSystemBars() {
     val barColor = Color.parseColor("#040707")
-    window.statusBarColor = barColor
-    window.navigationBarColor = barColor
-    WindowInsetsControllerCompat(window, window.decorView).apply {
-        isAppearanceLightStatusBars = false
-        isAppearanceLightNavigationBars = false
-    }
+    enableEdgeToEdge(
+        statusBarStyle = SystemBarStyle.dark(barColor),
+        navigationBarStyle = SystemBarStyle.dark(barColor),
+    )
 }
 
 private fun RelaySettings.withDefaultRelayId(defaultRelayId: String): RelaySettings =

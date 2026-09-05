@@ -54,19 +54,67 @@ Home Assistant recorder state rows. Long-term statistics publishing will be
 added after the packet timestamps and units are confirmed with real hardware
 logs.
 
-## Fitorb Mobile Relay for Android
+## Fitorb Mobile Relay for Android and iOS
 
-**Fitorb Mobile Relay** is the optional Android companion app for multi-day
+**Fitorb Mobile Relay** is the optional Android or iOS companion app for multi-day
 travel where the ring is not near Home Assistant Bluetooth. The app reads the
 ring on a configurable schedule, stores samples locally, and uploads batches to
 Home Assistant over your own HTTPS endpoint at `/api/fitorb/relay/v1/samples`.
 
-The Android app focuses on reliable mobile capture and relay upload. It shows
+Choose the connection behavior under **Settings → Devices & services → Fitorb
+→ Configure**:
+
+- **Direct Bluetooth** always polls the ring from Home Assistant.
+- **Mobile relay** accepts phone uploads without attempting direct BLE reads.
+- **Automatic fallback** uses recent relay uploads and resumes direct BLE polling
+  when the relay has been inactive for 30 minutes.
+
+The mobile apps focus on reliable capture and relay upload. They show
 real ring values, including activity and sleep-stage views, but Home Assistant
 remains the long-term history target.
 
+Android can schedule collection in the background. Because iOS suspends ordinary
+apps in the background, the iOS app sends once when opened after setup and then
+at the configured interval while it remains open. Both apps also provide a
+manual **Send** button and show the sent, accepted, duplicate, and rejected
+sample counts after every manual or scheduled operation. Build instructions are
+in [`android/README.md`](android/README.md) and [`ios/README.md`](ios/README.md).
+
+On iOS, a compatible ring may present a **Bluetooth Pairing Request** each time
+a collection starts. Choose **Cancel** or ignore it: it clears on its own after
+about 30 seconds and does not prevent collection. The relay uses a short-lived BLE data connection
+and does not need pairing to collect or upload samples. Accepting the request can
+create an unnecessary persistent Bluetooth relationship that may compete with
+Android background polling and increase avoidable power use.
+
+Health export is optional and disabled by default. The iOS app can write to
+Apple Health, and the Android app can write to Health Connect after the user
+grants the platform permissions. Supported exports are heart rate, blood
+oxygen, completed-day steps/distance/active calories, and completed sleep
+stages. Stress remains available only in Home Assistant because neither health
+platform provides a matching stress data type. A health export failure never
+blocks the Home Assistant upload.
+
+Health export is independent of the relay upload. For example, when the Android
+app writes ring data to Health Connect and the Home Assistant Companion app is
+configured to read Health Connect, Home Assistant can receive the same readings
+through both paths. The Companion app only needs read access; it does not write
+data back to the ring or Health Connect. Choose the direct Fitorb entities or
+the Companion-app Health Connect entities as the authoritative dashboard source
+to avoid displaying duplicate measurements.
+
+Relay uploads are mapped onto the same Home Assistant entities used by direct
+Bluetooth reads. The latest accepted values are restored after a Home Assistant
+restart, including battery, activity, heart rate, SpO2, stress, and sleep
+summary/stage durations.
+
+Sleep detection happens automatically on compatible rings; no bedtime action is
+required in the relay app. After the ring closes a sleep session, the next sync
+retrieves the summary and awake, light, deep, and REM durations. This flow has
+been validated end to end with a COLMI R12.
+
 Use the `fitorb.create_relay_token` service to create a relay-scoped token for
-one Android device. Store that token in the relay app. The token is only valid
+one mobile device. Store that token in the relay app. The token is only valid
 for Fitorb relay ingest and can be revoked with `fitorb.revoke_relay_token`.
 Treat it as a bearer secret and send it only over HTTPS.
 
@@ -82,7 +130,7 @@ When exactly one Fitorb ring is loaded, `entry_id` is optional. If multiple
 Fitorb rings are loaded, pass the desired config entry ID explicitly. The
 service response contains `token_id`, `token`, `entry_id`, `ring_id`, and
 `label`. The token begins with `fitorb_relay_`. Use `token` and `ring_id` in the
-Android relay app.
+mobile relay app.
 
 ```powershell
 Invoke-RestMethod `
@@ -166,14 +214,33 @@ When Home Assistant has no connectable Bluetooth path to the ring during a poll,
 integration keeps the last known values and marks the connection unavailable until a
 later poll reaches the ring again.
 
+### Android relay cannot discover or connect to one ring
+
+The Android relay closes its GATT connection after every bounded collection
+cycle. If it cannot discover or connect to one ring, first close other apps that
+may use the ring and try a general-purpose BLE scanner such as nRF Connect. If
+the scanner also cannot discover the ring while another phone can, the Android
+Bluetooth stack may have retained stale state for that device. Restart the
+Android phone, then retry the scanner and the relay. This recovery is
+system-level; it is not evidence that Health Connect or the relay upload path
+has changed the ring's data.
+
 ## Known Limits
 
-- The phone app may need to be disconnected while Home Assistant polls the ring.
-- Heart rate, SpO2, and stress may stay unknown until the live health command
-  format for this ring firmware is confirmed.
+- Another phone app may need to be disconnected while Home Assistant performs
+  direct Bluetooth polling. This does not apply when using **Mobile relay**
+  mode.
+- Direct-Bluetooth heart rate, SpO2, and stress remain best-effort because some
+  compatible firmware versions do not answer the known live health commands.
 - Calories and distance units should be verified against real ring data.
 - Unknown BLE packets are logged for analysis and ignored by Version 1.
 
 ## License
 
 MIT
+
+## Credits
+
+- Original project author: [ichwars](https://github.com/ichwars)
+- Mobile relay integration and COLMI R12 device validation: [DuvTheDove](https://github.com/plughie)
+- Development assistance: ChatGPT/Codex

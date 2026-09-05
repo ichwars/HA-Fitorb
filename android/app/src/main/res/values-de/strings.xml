@@ -20,16 +20,16 @@
     <string name="button_next">Weiter</string>
     <string name="button_use_ring">Ring übernehmen</string>
     <string name="button_back">Zurück</string>
-    <string name="button_test_send">Test senden</string>
+    <string name="button_test_send">Senden</string>
     <string name="button_sending">Sende...</string>
     <string name="button_open_dashboard">Dashboard öffnen</string>
     <string name="button_edit_connection">Verbindung bearbeiten</string>
     <string name="button_save">Speichern</string>
-    <string name="button_test">Test</string>
+    <string name="button_test">Senden</string>
     <string name="button_reopen_setup">Setup neu öffnen</string>
     <string name="status_ready">Bereit</string>
-    <string name="status_sending">Sende Test...</string>
-    <string name="status_ok">OK: %1$d neu, %2$d doppelt, %3$d abgewiesen</string>
+    <string name="status_sending">Sende...</string>
+    <string name="status_ok">%1$d gesendet: %2$d neu, %3$d doppelt, %4$d abgewiesen</string>
     <string name="status_error">Fehler: %1$s</string>
     <string name="unknown_error">Unbekannt</string>
     <string name="last_sync_none">Noch kein Upload</string>
@@ -113,4 +113,9 @@
     <string name="info_ring">Ring</string>
     <string name="info_interval">Intervall</string>
     <string name="sync_interval">Sync-Intervall</string>
+    <string name="health_connect_title">Ringdaten in Health Connect speichern</string>
+    <string name="health_connect_description">Herzfrequenz, Blutsauerstoff, Aktivität abgeschlossener Tage und Schlaf. Stress bleibt in Home Assistant.</string>
+    <string name="health_connect_on">Health-Connect-Synchronisierung ist aktiviert</string>
+    <string name="health_connect_off">Health-Connect-Synchronisierung ist deaktiviert</string>
+    <string name="health_connect_unavailable">Health Connect ist nicht verfügbar oder der Zugriff wurde nicht gewährt</string>
 </resources>

@@ -20,16 +20,16 @@
     <string name="button_next">Next</string>
     <string name="button_use_ring">Use ring</string>
     <string name="button_back">Back</string>
-    <string name="button_test_send">Send test</string>
+    <string name="button_test_send">Send</string>
     <string name="button_sending">Sending...</string>
     <string name="button_open_dashboard">Open dashboard</string>
     <string name="button_edit_connection">Edit connection</string>
     <string name="button_save">Save</string>
-    <string name="button_test">Test</string>
+    <string name="button_test">Send</string>
     <string name="button_reopen_setup">Open setup again</string>
     <string name="status_ready">Ready</string>
-    <string name="status_sending">Sending test...</string>
-    <string name="status_ok">OK: %1$d new, %2$d duplicate, %3$d rejected</string>
+    <string name="status_sending">Sending...</string>
+    <string name="status_ok">Sent %1$d: %2$d new, %3$d duplicate, %4$d rejected</string>
     <string name="status_error">Error: %1$s</string>
     <string name="unknown_error">Unknown</string>
     <string name="last_sync_none">No upload yet</string>
@@ -113,4 +113,9 @@
     <string name="info_ring">Ring</string>
     <string name="info_interval">Interval</string>
     <string name="sync_interval">Sync interval</string>
+    <string name="health_connect_title">Save ring data to Health Connect</string>
+    <string name="health_connect_description">Heart rate, blood oxygen, completed-day activity, and sleep. Stress stays in Home Assistant.</string>
+    <string name="health_connect_on">Health Connect sync is on</string>
+    <string name="health_connect_off">Health Connect sync is off</string>
+    <string name="health_connect_unavailable">Health Connect is unavailable or access was not granted</string>
 </resources>
